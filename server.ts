@@ -12,8 +12,19 @@ import { realtimeHub } from './src/server/ws.js';
 
 async function bootstrap(): Promise<void> {
   const db = getDb();
-  await runMigrations(db);
-  await seedDatabase(db);
+  db.on('error', (err) => {
+    console.warn('[pg] Idle client error:', err.message);
+  });
+
+  try {
+    await runMigrations(db);
+    await seedDatabase(db);
+  } catch (err) {
+    console.warn(
+      '[server] PostgreSQL is not reachable at startup; continuing without DB initialization. Configure DATABASE_URL to connect PostgreSQL.',
+      err instanceof Error ? err.message : err,
+    );
+  }
 
   const app = createApp(db);
 

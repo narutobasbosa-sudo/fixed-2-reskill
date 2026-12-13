@@ -1,102 +1,32 @@
 import pg from 'pg';
 import { config } from './config.js';
-import { MockPgPool } from './mockDb.js';
 
 const { Pool } = pg;
 
-export interface DbInstance {
-  query(text: string, params?: unknown[]): Promise<{ rows: any[]; rowCount: number | null }>;
-  end(): Promise<void>;
-}
-
-const CONNECTION_ERROR_CODES = new Set([
-  'ECONNREFUSED',
-  'ENOTFOUND',
-  'ETIMEDOUT',
-  'EAI_AGAIN',
-  'ECONNRESET',
-  'EHOSTUNREACH',
-]);
-
-function isConnectionError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { code?: string; message?: string; errors?: unknown[] };
-  if (e.code && CONNECTION_ERROR_CODES.has(e.code)) return true;
-  if (Array.isArray(e.errors) && e.errors.some((sub) => isConnectionError(sub))) return true;
-  if (typeof e.message === 'string') {
-    const msg = e.message.toLowerCase();
-    return (
-      msg.includes('econnrefused') ||
-      msg.includes('connection terminated') ||
-      msg.includes('timeout expired') ||
-      msg.includes('connect etimedout')
-    );
-  }
-  return false;
-}
-
-class FallbackDb implements DbInstance {
-  private pgPool: pg.Pool | null;
-  private mockPool: MockPgPool | null = null;
-  private hasQueriedRealDb = false;
-
-  constructor(connectionString: string) {
-    const isLocal =
-      connectionString.includes('127.0.0.1') ||
-      connectionString.includes('localhost') ||
-      connectionString.includes('::1');
-
-    this.pgPool = new Pool({
-      connectionString,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
-      max: 20,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 2_000,
-    });
-  }
-
-  async query(text: string, params: unknown[] = []): Promise<{ rows: any[]; rowCount: number | null }> {
-    if (this.mockPool) {
-      return this.mockPool.query(text, params);
-    }
-
-    try {
-      const res = await this.pgPool!.query(text, params);
-      this.hasQueriedRealDb = true;
-      return { rows: res.rows, rowCount: res.rowCount };
-    } catch (err) {
-      if (!this.hasQueriedRealDb && isConnectionError(err)) {
-        console.warn('[AI Studio] PostgreSQL not connected — falling back to in-memory mock database');
-        const deadPool = this.pgPool;
-        this.pgPool = null;
-        deadPool?.end().catch(() => {});
-        this.mockPool = new MockPgPool();
-        return this.mockPool.query(text, params);
-      }
-      throw err;
-    }
-  }
-
-  async end(): Promise<void> {
-    if (this.pgPool) {
-      await this.pgPool.end();
-      this.pgPool = null;
-    }
-    if (this.mockPool) {
-      await this.mockPool.end();
-      this.mockPool = null;
-    }
-  }
-}
+export type DbInstance = pg.Pool;
 
 let sharedPool: DbInstance | null = null;
 
 /**
- * Create a PostgreSQL connection pool (with automatic in-memory fallback when
- * no PostgreSQL server is available in the local preview environment).
+ * Create a PostgreSQL connection pool.
+ * Works with local Postgres, Neon, Supabase, Railway, AWS RDS, etc.
+ * Always enable SSL for non-local hosts.
  */
 export function createDatabase(connectionString: string = config.databaseUrl): DbInstance {
-  return new FallbackDb(connectionString);
+  const isLocal =
+    connectionString.includes('127.0.0.1') ||
+    connectionString.includes('localhost') ||
+    connectionString.includes('::1');
+
+  const pool = new Pool({
+    connectionString,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+    max: 20,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+  });
+
+  return pool;
 }
 
 export function getDb(): DbInstance {
