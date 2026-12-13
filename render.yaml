@@ -1,0 +1,24 @@
+# Render Blueprint: one public HTTPS service that serves the React build AND the API + WebSocket.
+# Database: use a managed Postgres (Neon / Supabase / Render Postgres) and paste its URL as DATABASE_URL.
+services:
+  - type: web
+    name: reskill
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true            # redeploys on every push to the connected branch (main)
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 20
+      - key: DATABASE_URL
+        sync: false             # paste your Neon / Supabase connection string in the Render dashboard
+      - key: APP_URL
+        sync: false             # e.g. https://reskill.onrender.com  (your public HTTPS URL)
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true

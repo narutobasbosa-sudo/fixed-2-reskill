@@ -1,0 +1,748 @@
+openapi: 3.0.3
+info:
+  title: ReSkill — Student Skill Exchange API
+  version: 1.0.0
+  description: |
+    RESTful, versioned (`/api/v1`) API for a peer-to-peer student skill exchange platform.
+
+    * **Auth**: short-lived JWT access token (`Authorization: Bearer <token>`) + rotating refresh token
+      (HttpOnly cookie `reskill_refresh_token`, or `refreshToken` in the body). Re-using a rotated refresh
+      token revokes all sessions of that user.
+    * **Roles (RBAC, enforced by backend middleware)**: `STUDENT`, `MODERATOR`, `ADMIN`.
+    * **Errors** always use one JSON shape: `{ "error": { "code": "...", "message": "...", "details"?: {} } }`.
+    * **Pagination** uses `page` and `limit` query params and returns `pagination: { page, limit, total, totalPages }`.
+    * **Rate limits**: 40 requests / 15 min on `/auth/*`, 200 requests / min on the rest of `/api/v1`.
+    * Interactive docs are served at `/api/docs`.
+servers:
+  - url: /api/v1
+tags:
+  - { name: Health }
+  - { name: Auth }
+  - { name: Skills }
+  - { name: Matches }
+  - { name: Exchanges }
+  - { name: Messages }
+  - { name: Uploads }
+  - { name: Moderation }
+  - { name: Admin }
+  - { name: Notifications }
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      tags: [Health]
+      security: []
+      summary: Service and database health check (also available at /api/health)
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+  /auth/register:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Register a new STUDENT account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { description: Email already registered, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Log in with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { description: Invalid credentials, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: Account suspended, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Rotate the refresh token and issue a new access token
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken: { type: string, description: Optional when the HttpOnly cookie is sent }
+      responses:
+        '200':
+          description: New token pair
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accessToken: { type: string }
+                  refreshToken: { type: string }
+        '401': { description: Missing / invalid / expired / re-used refresh token, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Revoke the refresh token and clear the cookie
+      responses:
+        '200':
+          description: Logged out
+          content:
+            application/json:
+              schema: { type: object, properties: { loggedOut: { type: boolean } } }
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Current user profile
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: { type: object, properties: { user: { $ref: '#/components/schemas/User' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /skills:
+    get:
+      tags: [Skills]
+      security: []
+      summary: Public skill catalog and categories
+      responses:
+        '200':
+          description: Catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  skills: { type: array, items: { $ref: '#/components/schemas/Skill' } }
+                  categories: { type: array, items: { $ref: '#/components/schemas/SkillCategory' } }
+    post:
+      tags: [Skills]
+      summary: Add a skill to the catalog (MODERATOR, ADMIN)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, categoryId]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                description: { type: string, maxLength: 400 }
+                categoryId: { type: integer }
+      responses:
+        '201': { description: Skill created }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /skills/my:
+    get:
+      tags: [Skills]
+      summary: Skills the current user offers or wants
+      responses:
+        '200':
+          description: List
+          content:
+            application/json:
+              schema: { type: object, properties: { skills: { type: array, items: { $ref: '#/components/schemas/UserSkill' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Skills]
+      summary: Add or update an OFFER / WANT skill on my profile (upsert)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [skillId, type]
+              properties:
+                skillId: { type: integer }
+                type: { type: string, enum: [OFFER, WANT] }
+                proficiency: { type: string, enum: [BEGINNER, INTERMEDIATE, ADVANCED, EXPERT], default: INTERMEDIATE }
+                notes: { type: string, maxLength: 300 }
+      responses:
+        '201': { description: Saved }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /skills/my/{userSkillId}:
+    delete:
+      tags: [Skills]
+      summary: Remove one of my skills
+      parameters:
+        - { name: userSkillId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Deleted }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /matches:
+    get:
+      tags: [Matches]
+      summary: Ranked peer matches with server-side pagination and multi-criteria filtering
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 12 } }
+        - { name: search, in: query, schema: { type: string }, description: Matches name, university, major or skill }
+        - { name: category, in: query, schema: { type: string }, description: Skill category slug or name }
+        - { name: matchType, in: query, schema: { type: string, enum: [all, reciprocal, teaching, learning], default: all } }
+        - { name: proficiency, in: query, schema: { type: string, enum: [all, BEGINNER, INTERMEDIATE, ADVANCED, EXPERT] } }
+      responses:
+        '200':
+          description: Paginated matches
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Match' } }
+                  pagination: { $ref: '#/components/schemas/Pagination' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /exchanges:
+    get:
+      tags: [Exchanges]
+      summary: My exchanges (as requester or recipient), paginated in SQL
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 10 } }
+        - { name: status, in: query, schema: { type: string, enum: [ALL, PENDING, ACCEPTED, DECLINED, COMPLETED, CANCELLED], default: ALL } }
+      responses:
+        '200':
+          description: Paginated exchanges with sessions and reviews
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Exchange' } }
+                  exchanges: { type: array, items: { $ref: '#/components/schemas/Exchange' }, description: Alias of items }
+                  pagination: { $ref: '#/components/schemas/Pagination' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Exchanges]
+      summary: Propose a skill exchange to another student
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recipientId, offeredSkillId, requestedSkillId]
+              properties:
+                recipientId: { type: integer }
+                offeredSkillId: { type: integer }
+                requestedSkillId: { type: integer }
+                proposedSchedule: { type: string, maxLength: 200 }
+                message: { type: string, maxLength: 800 }
+      responses:
+        '201': { description: Proposal created (status PENDING) }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Identical pending request already exists, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /exchanges/{id}/status:
+    patch:
+      tags: [Exchanges]
+      summary: Change exchange status (state machine enforced on the server)
+      description: |
+        Allowed transitions:
+        * `PENDING → ACCEPTED | DECLINED` — recipient only
+        * `PENDING → CANCELLED` — requester only
+        * `ACCEPTED → COMPLETED | CANCELLED` — either participant
+        Anything else returns `409 INVALID_STATUS_TRANSITION`.
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [ACCEPTED, DECLINED, COMPLETED, CANCELLED] }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /exchanges/{id}/sessions:
+    post:
+      tags: [Exchanges]
+      summary: Schedule a session (exchange must be ACCEPTED)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scheduledAt]
+              properties:
+                scheduledAt: { type: string, format: date-time }
+                durationMinutes: { type: integer, minimum: 15, maximum: 240, default: 60 }
+                meetingNotes: { type: string, maxLength: 500 }
+      responses:
+        '201': { description: Session scheduled }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /exchanges/{id}/reviews:
+    post:
+      tags: [Exchanges]
+      summary: Review the other participant (exchange must be COMPLETED, one review per reviewer)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rating]
+              properties:
+                rating: { type: integer, minimum: 1, maximum: 5 }
+                comment: { type: string, maxLength: 600 }
+      responses:
+        '201': { description: Review created }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /messages/{exchangeId}:
+    get:
+      tags: [Messages]
+      summary: Chat history of an exchange (participants only)
+      parameters:
+        - { name: exchangeId, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200':
+          description: Messages
+          content:
+            application/json:
+              schema: { type: object, properties: { messages: { type: array, items: { $ref: '#/components/schemas/Message' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Messages]
+      summary: Send a message (also pushed to the other user over WebSocket `/ws`)
+      parameters:
+        - { name: exchangeId, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        '201': { description: Message sent }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /uploads/my:
+    get:
+      tags: [Uploads]
+      summary: My portfolio uploads
+      responses:
+        '200': { description: List of upload metadata }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /uploads/portfolio:
+    post:
+      tags: [Uploads]
+      summary: Upload a portfolio proof file (JPEG, PNG, WEBP, PDF or TXT, max 5 MB)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, skillId]
+              properties:
+                file: { type: string, format: binary }
+                skillId: { type: integer }
+      responses:
+        '201': { description: Stored }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /uploads/portfolio/{id}/file:
+    get:
+      tags: [Uploads]
+      summary: Download a file (owner, MODERATOR or ADMIN only)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200': { description: File bytes }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /moderation/reports:
+    post:
+      tags: [Moderation]
+      summary: Report another user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reportedUserId, reason]
+              properties:
+                reportedUserId: { type: integer }
+                exchangeId: { type: integer, nullable: true }
+                reason: { type: string, minLength: 3, maxLength: 200 }
+                details: { type: string, maxLength: 1000 }
+      responses:
+        '201': { description: Report created }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    get:
+      tags: [Moderation]
+      summary: Moderation queue and skill-verification queue (MODERATOR, ADMIN)
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [ALL, OPEN, IN_REVIEW, RESOLVED, DISMISSED], default: ALL } }
+        - { $ref: '#/components/parameters/Page' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200': { description: Reports, verifications and pagination }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /moderation/reports/{id}:
+    patch:
+      tags: [Moderation]
+      summary: Update a report status / resolution notes (MODERATOR, ADMIN)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [OPEN, IN_REVIEW, RESOLVED, DISMISSED] }
+                resolutionNotes: { type: string, maxLength: 800 }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /moderation/users/{id}/status:
+    patch:
+      tags: [Moderation]
+      summary: Suspend / reactivate a student account (MODERATOR, ADMIN)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [ACTIVE, SUSPENDED, PENDING] }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /moderation/user-skills/{id}/verify:
+    patch:
+      tags: [Moderation]
+      summary: Verify / unverify an offered skill (MODERATOR, ADMIN)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [verified]
+              properties:
+                verified: { type: boolean }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/analytics:
+    get:
+      tags: [Admin]
+      summary: Aggregated platform metrics for dashboard charts (ADMIN)
+      responses:
+        '200': { description: Totals, exchangesByStatus, skillsByCategory, weeklyActivity, topSkills, reviews }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: Searchable, paginated user list (ADMIN)
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: search, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Users and pagination }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/users/{id}/role:
+    patch:
+      tags: [Admin]
+      summary: Change a user's role (ADMIN; cannot change your own role)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [STUDENT, MODERATOR, ADMIN] }
+      responses:
+        '200': { description: Updated }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/jobs:
+    get:
+      tags: [Admin]
+      summary: Latest background jobs (ADMIN)
+      responses:
+        '200': { description: Jobs }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/jobs/trigger:
+    post:
+      tags: [Admin]
+      summary: Queue an asynchronous background job (ADMIN)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jobType]
+              properties:
+                jobType: { type: string, enum: [ANALYTICS_EXPORT, MATCH_DIGEST] }
+      responses:
+        '202': { description: Job accepted and running in the background }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: My latest 30 notifications
+      responses:
+        '200': { description: Notifications }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /notifications/read-all:
+    patch:
+      tags: [Notifications]
+      summary: Mark all my notifications as read
+      responses:
+        '200': { description: Updated }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    IdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+  responses:
+    ValidationError:
+      description: Invalid request (VALIDATION_ERROR, INVALID_ID, INVALID_JSON)
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Unauthorized:
+      description: Missing, invalid or expired access token
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Forbidden:
+      description: Authenticated but the role / ownership does not allow this action
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Resource does not exist
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Conflict:
+      description: State conflict (duplicate, invalid status transition, already reviewed, ...)
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    RateLimited:
+      description: Too many requests
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string }
+            details: { type: object }
+    Health:
+      type: object
+      properties:
+        status: { type: string, example: ok }
+        database: { type: string, example: connected }
+        engine: { type: string, example: postgresql }
+        uptimeSeconds: { type: integer }
+        timestamp: { type: string, format: date-time }
+    Pagination:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+        totalPages: { type: integer }
+    RegisterRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 80 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8, maxLength: 120 }
+        university: { type: string }
+        major: { type: string }
+        bio: { type: string, maxLength: 500 }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    AuthResponse:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        accessToken: { type: string }
+        refreshToken: { type: string }
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [STUDENT, MODERATOR, ADMIN] }
+        university: { type: string }
+        major: { type: string }
+        bio: { type: string }
+        avatarUrl: { type: string }
+        status: { type: string, enum: [ACTIVE, SUSPENDED, PENDING] }
+    SkillCategory:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        slug: { type: string }
+        description: { type: string }
+    Skill:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        description: { type: string }
+        categoryId: { type: integer }
+        categoryName: { type: string }
+        categorySlug: { type: string }
+    UserSkill:
+      type: object
+      properties:
+        userSkillId: { type: integer }
+        skillId: { type: integer }
+        skillName: { type: string }
+        type: { type: string, enum: [OFFER, WANT] }
+        proficiency: { type: string }
+        notes: { type: string }
+        verified: { type: boolean }
+    Match:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        university: { type: string }
+        matchCategory: { type: string, enum: [RECIPROCAL, THEY_TEACH_YOU, YOU_TEACH_THEM, DISCOVERY] }
+        matchScore: { type: integer, minimum: 0, maximum: 100 }
+        averageRating: { type: number }
+        offers: { type: array, items: { $ref: '#/components/schemas/UserSkill' } }
+        wants: { type: array, items: { $ref: '#/components/schemas/UserSkill' } }
+    Exchange:
+      type: object
+      properties:
+        id: { type: integer }
+        status: { type: string, enum: [PENDING, ACCEPTED, DECLINED, COMPLETED, CANCELLED] }
+        requester_id: { type: integer }
+        recipient_id: { type: integer }
+        offeredSkillName: { type: string }
+        requestedSkillName: { type: string }
+        proposed_schedule: { type: string }
+        message: { type: string }
+        sessions: { type: array, items: { type: object } }
+        reviews: { type: array, items: { type: object } }
+    Message:
+      type: object
+      properties:
+        id: { type: integer }
+        exchangeId: { type: integer }
+        senderId: { type: integer }
+        senderName: { type: string }
+        body: { type: string }
+        createdAt: { type: string, format: date-time }

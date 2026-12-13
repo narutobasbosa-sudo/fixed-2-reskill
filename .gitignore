@@ -1,0 +1,11 @@
+node_modules/
+dist/
+uploads/
+data/
+*.db
+*.db-journal
+.env
+.env.local
+.DS_Store
+coverage/
+*.log

@@ -1,0 +1,6 @@
+{
+  "name": "ReSkill — Student Skill Exchange",
+  "description": "A full-stack peer-to-peer student skill exchange platform with reciprocal matchmaking, real-time WebSocket chat, portfolio verification, moderation queues, and administrative analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
